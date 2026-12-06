@@ -1,0 +1,289 @@
+#version 450
+
+layout(local_size_x=8, local_size_y=8) in;
+layout(push_constant) uniform Params {
+    dvec2 center;
+    double stepSize;
+    uint width, height, limit, refCount, firstTile, adaptive;
+    dvec2 centerLow;
+    double stepLow;
+    uint pathSize, side, holes, mirror, firstRow, rows;
+    double yFactor;
+    float patternScale;
+} p;
+
+struct Pixel { uint iter; float smoothN; };
+layout(std430, binding=0) writeonly buffer Image { Pixel pixels[]; };
+layout(std430, binding=1) readonly buffer Orbit { dvec2 refZ[]; };
+
+Pixel unfinished() { return Pixel(0u, 0.0); }
+Pixel invalid() { return Pixel(0xffffffffu, 0.0); }
+
+Pixel escaped(uint n, double radius2) {
+    if (isinf(radius2)) return invalid();
+    // The transcendental functions affect only the palette.
+    if (radius2 > 1e35lf) {
+        int e;
+        float m=float(frexp(radius2,e));
+        return Pixel(n,float(n)+1.0-log2(0.5*(log2(m)+float(e))));
+    }
+    return Pixel(n, float(n) + 1.0 - log2(0.5 * log2(float(radius2))));
+}
+
+// Error-free TwoSum and FMA-based product with first-order low terms.
+// 'precise' prevents contraction or reassociation of residual arithmetic.
+dvec2 sumDD(dvec2 a, dvec2 b) {
+    precise double h = a.x + b.x;
+    precise double v = h - a.x;
+    precise double l = ((a.x - (h - v)) + (b.x - v)) + (a.y + b.y);
+    precise double s = h + l;
+    precise double e = l - (s - h);
+    return dvec2(s,e);
+}
+
+// Explicit subtraction preserves the low part on NVIDIA drivers where
+// passing a negated product directly to sumDD loses precision.
+dvec2 subDD(dvec2 a, dvec2 b) {
+    precise double h = a.x - b.x;
+    precise double v = h - a.x;
+    precise double l = ((a.x - (h - v)) - (b.x + v)) + (a.y - b.y);
+    precise double s = h + l;
+    precise double e = l - (s - h);
+    return dvec2(s,e);
+}
+
+dvec2 mulDD(dvec2 a, dvec2 b) {
+    precise double h = a.x*b.x;
+    precise double l = fma(a.x, b.x, -h) + fma(a.y, b.x, a.x*b.y);
+    precise double s = h + l;
+    precise double e = l - (s-h);
+    return dvec2(s,e);
+}
+
+// Do not round a corrected vertical offset to one double before a DD retry.
+dvec2 verticalDD(double y) {
+    if(p.yFactor==1.0)return dvec2(y,0.0);
+    return mulDD(dvec2(y,0.0),dvec2(p.yFactor,0.0));
+}
+
+Pixel retryDD(dvec2 offset) {
+    dvec2 stepDD = dvec2(p.stepSize,p.stepLow);
+    dvec2 cr = sumDD(dvec2(p.center.x,p.centerLow.x),mulDD(stepDD,dvec2(offset.x,0.0)));
+    dvec2 ci = sumDD(dvec2(p.center.y,p.centerLow.y),mulDD(stepDD,verticalDD(offset.y)));
+    dvec2 x = dvec2(0.0), y = x, xx = x, yy = x;
+    for (uint n=1u; n<=p.limit; ++n) {
+        y = sumDD(2.0*mulDD(x,y),ci);
+        x = sumDD(subDD(xx,yy),cr);
+        xx = mulDD(x,x);
+        yy = mulDD(y,y);
+        if (xx.x + yy.x > 256.0) return escaped(n,xx.x + yy.x);
+    }
+    return unfinished();
+}
+
+Pixel direct(dvec2 dc) {
+    dvec2 c = p.center + dc;
+    // Skip only the strict interiors, leaving a margin for roundoff.
+    double a = c.x - 0.25;
+    double b = c.y * c.y;
+    double q = a*a + b;
+    if (q*(q+a) < 0.25*b - 1e-12lf ||
+        (c.x+1.0)*(c.x+1.0) + b < 0.0625 - 1e-12lf)
+        return unfinished();
+
+    double x = 0.0, y = 0.0, xx = 0.0, yy = 0.0;
+    float amplification2 = 1.0;
+    for (uint n = 1u; n <= p.limit; ++n) {
+        y = fma(x+x, y, c.y);
+        x = xx - yy + c.x;
+        xx = x*x;
+        yy = y*y;
+        double r = xx + yy;
+        if (r > 256.0) return escaped(n, r);
+        // Propagate a rough roundoff variance: the local magnification of
+        // perturbations under z -> z*z+c is |2z|. This is not an error bound.
+        amplification2 = 4.0*float(r)*amplification2 + 1.0;
+        if (p.adaptive != 0u && amplification2 > 1e26) return Pixel(0xfffffffeu,0.0);
+    }
+    return unfinished();
+}
+
+Pixel perturb(dvec2 dc) {
+    dvec2 dz = dvec2(0.0);
+    dvec2 ref = dvec2(0.0);
+    uint j = 0u;
+    // Estimate error growth measured in squared units of machine epsilon.
+    // Seed with delta-scale errors, not absolute centre-coordinate errors.
+    double growth = 0.0;
+    for (uint n = 1u; n <= p.limit; ++n) {
+        // dz' = dz * (2*Z + dz) + dc. Keep dc separate from the centre.
+        dvec2 t = ref + ref + dz;
+        dz = dvec2(fma(dz.x, t.x, -dz.y*t.y),
+                   fma(dz.x, t.y,  dz.y*t.x)) + dc;
+        ref = refZ[++j];
+        dvec2 z = ref + dz;
+        double r = dot(z,z);
+        double d = dot(dz,dz);
+        growth += d;
+        if (growth > 1e21lf || isnan(r) || r < 1e-18lf*d)
+            return Pixel(0xfffffffeu,0.0);
+        if (r > 256.0) return escaped(n, r);
+        growth *= 4.0*r;
+        if (r < d || j+1u == p.refCount) {
+            // Restart at reference Z[0]=0 without resetting the pixel iteration.
+            dz = z;
+            ref = dvec2(0.0);
+            j = 0u;
+        }
+    }
+    return unfinished();
+}
+
+// Sparse second pass. Use high and low parts of the MPFR orbit as well as
+// of the step. Even here dc must stay separate from the centre.
+Pixel deepDD(dvec2 offset) {
+    dvec2 stepDD = dvec2(p.stepSize,p.stepLow);
+    dvec2 a = mulDD(stepDD,dvec2(offset.x,0.0)), b = mulDD(stepDD,verticalDD(offset.y));
+    dvec2 x = dvec2(0.0), y = x, u = x, v = x;
+    uint j=0u;
+    for (uint n=1u;n<=p.limit;++n) {
+        dvec2 s=sumDD(2.0*u,x), t=sumDD(2.0*v,y);
+        dvec2 nx=sumDD(subDD(mulDD(x,s),mulDD(y,t)),a);
+        y=sumDD(sumDD(mulDD(x,t),mulDD(y,s)),b);
+        x=nx;
+        ++j;
+        dvec2 hi=refZ[p.refCount+j],lo=refZ[p.refCount+p.pathSize+j];
+        u=dvec2(hi.x,lo.x);v=dvec2(hi.y,lo.y);
+        dvec2 zx=sumDD(u,x),zy=sumDD(v,y);
+        double r=zx.x*zx.x+zy.x*zy.x, d=x.x*x.x+y.x*y.x;
+        if (r>256.0) return escaped(n,r);
+        if (isnan(r) || r<1e-36lf*d) return invalid();
+        if (r<d || j+1u==p.pathSize) {
+            x=zx;y=zy;u=dvec2(0.0);v=u;j=0u;
+        }
+    }
+    return unfinished();
+}
+
+// Positive distances to the four edges mean the sample lies inside the
+// removed square. Compute the pixel's covered area and shade its bevel.
+void tileShade(vec2 lo, vec2 hi, float side, inout float open,
+               inout float phase, inout float glow) {
+    vec2 edges=min(lo,hi);
+    float distancePx=min(edges.x,edges.y);
+    if (distancePx < -max(0.5,0.3*side)) return;
+    float depth=max(distancePx,0.0)/side;
+    float lit=clamp((min(hi.x,lo.y)-min(lo.x,hi.y))/(0.02*side+1.0),-1.0,1.0);
+    float rim=smoothstep(6.0,28.0,side);
+    if (distancePx < 0.5) {
+        float proximity=length(min(edges,vec2(0.0)))/side;
+        float halo=(1.0-smoothstep(0.0,0.28,proximity));
+        glow=max(glow,rim*halo*halo*(0.36+0.08*lit));
+    }
+    if(distancePx <= -0.5) return;
+    vec2 coverage=clamp(min(lo,vec2(0.5))+min(hi,vec2(0.5)),0.0,1.0);
+    float alpha=coverage.x*coverage.y*smoothstep(0.8*p.patternScale,3.2*p.patternScale,side);
+    float interior=0.06+0.16*(1.0-smoothstep(0.0,0.54,depth));
+    float bevel=1.0-smoothstep(0.0,0.10,depth);
+    interior+=rim*(0.25-0.11*lit)*bevel*bevel;
+    phase+=open*alpha*interior;
+    open*=1.0-alpha;
+}
+
+Pixel carpet(vec2 screenXY) {
+    float open=1.0, phase=0.0, glow=0.0;
+    float span=float(max(double(p.width),double(p.height)*p.yFactor));
+    if(p.pathSize!=0u)
+        tileShade(screenXY-vec2(refZ[0]),vec2(refZ[1])-screenXY,span,open,phase,glow);
+    float period=float(p.stepLow);
+    for (uint j=p.pathSize; j<p.refCount && open>0.0; ++j) {
+        vec2 u=fract(screenXY/period+vec2(refZ[j]))-0.5;
+        vec2 lo=(u+1.0/6.0)*period, hi=(1.0/6.0-u)*period;
+        tileShade(lo,hi,min(span,period/3.0),open,phase,glow);
+        period/=3.0;
+    }
+    return Pixel(1u,phase+open*(0.32+glow));
+}
+
+// Project just the two nearest columns/rows. The pixel footprint and
+// luminous borders are both smaller than one cell at every visible level.
+Pixel pattern(vec2 screenXY) {
+    float open=1.0, phase=0.0, glow=0.0;
+    float span=float(max(double(p.width),double(p.height)*p.yFactor));
+    for(uint i=0u;i<p.pathSize;i+=2u) {
+        float keep=1.0;
+        tileShade(screenXY-vec2(refZ[i]),vec2(refZ[i+1u])-screenXY,span,keep,phase,glow);
+        open=max(0.0,open-(1.0-keep));
+    }
+    int n=int(p.side);
+    float period=float(p.stepLow);
+    for(uint j=p.pathSize; j<p.refCount && open>0.0; ++j) {
+        float size=period/float(n);
+        vec2 cell=fract(screenXY/period+vec2(refZ[j]))*float(n);
+        ivec2 corner=ivec2(floor(cell+0.5))-1;
+        float incoming=open;
+        for(int k=0;k<4;++k) {
+            ivec2 a=corner+ivec2(k&1,k>>1);
+            ivec2 idx=ivec2(a.x<0?n-1:a.x==n?0:a.x,
+                            a.y<0?n-1:a.y==n?0:a.y);
+            vec2 lo=(cell-vec2(a))*size,hi=size-lo;
+            if(p.mirror!=0u) {
+                vec2 world=screenXY-vec2(p.center)+0.5*size-lo;
+                if((p.mirror & (world.x<0.0 ? 1u : 2u))!=0u)idx.x=n-1-idx.x;
+                if((p.mirror & (world.y<0.0 ? 4u : 8u))!=0u)idx.y=n-1-idx.y;
+            }
+            if((p.holes & (1u<<uint((n-1-idx.y)*n+idx.x)))==0u)continue;
+            float keep=incoming;
+            tileShade(lo,hi,min(span,size),keep,phase,glow);
+            open=max(0.0,open-(incoming-keep));
+        }
+        period=size;
+    }
+    return Pixel(1u,phase+open*(0.32+glow));
+}
+
+// Fast path for matching editor expressions at ordinary magnifications.
+// centerLow stores the parameter k on this path.
+Pixel family(dvec2 dc) {
+    dvec2 point=p.center+dc;
+    dvec2 c=p.adaptive==11u ? p.centerLow : point;
+    dvec2 z=p.adaptive==11u ? point : dvec2(0.);
+    for(uint n=1u;n<=p.limit;++n) {
+        if(p.adaptive==12u)z=abs(z);
+        if(p.adaptive==13u)z.y=-z.y;
+        precise dvec2 zz=dvec2(z.x*z.x-z.y*z.y,2.0*z.x*z.y);
+        if(p.adaptive==14u)zz=dvec2(zz.x*z.x-zz.y*z.y,zz.x*z.y+zz.y*z.x);
+        z=zz+c;
+        double r=dot(z,z);
+        if(r>256.0)return escaped(n,r);
+    }
+    return unfinished();
+}
+
+void main() {
+    uint tile = p.firstTile + gl_WorkGroupID.x;
+    uint columns = (p.width+7u)/8u;
+    uvec2 xy = 8u*uvec2(tile % columns, tile / columns) + gl_LocalInvocationID.xy;
+    if (p.adaptive == 2u || p.adaptive == 3u) {
+        uint i = tile*64u + gl_LocalInvocationIndex;
+        if (i >= p.refCount) return;
+        xy = uvec2(refZ[i]);
+    }
+    if (xy.x >= p.width || xy.y >= p.rows) return;
+    // Both passes address a band-local buffer. Evaluate the scene on the
+    // full sample grid, including the coarse-level tests in carpet/pattern.
+    dvec2 offset = dvec2(double(xy.x)+0.5-double(p.width)*0.5,
+                         double(p.height)*0.5-double(p.firstRow+xy.y)-0.5);
+    dvec2 screen = dvec2(offset.x,offset.y*p.yFactor);
+    dvec2 dc = screen * p.stepSize;
+    Pixel result;
+    if (p.adaptive >= 11u) result = family(dc);
+    else if (p.adaptive == 4u) result = carpet(vec2(screen));
+    else if (p.adaptive == 5u) result = pattern(vec2(screen));
+    else if (p.adaptive == 2u) result = retryDD(offset);
+    else if (p.adaptive == 3u) result = deepDD(offset);
+    else if (p.refCount == 0u) result = direct(dc);
+    else result = perturb(dc);
+    pixels[xy.y*p.width + xy.x] = result;
+}
+

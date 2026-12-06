@@ -1,0 +1,35 @@
+# Локальные инструменты, сборки и отчёты
+/.tools/
+/.scratch/
+/build/
+/Orbita/
+/dist/
+/output/
+/results/
+/tmp/
+
+# Сохранённые локально проект, снимок галереи и кадр вне PDF-руководства
+/Галерея.orbita
+/Галерея.png
+/manual/images/custom.png
+
+# Промежуточные файлы компиляции
+*.o
+*.obj
+*.spv
+*.exe
+*.dll
+*.pdb
+
+# Кэш Python и локальные настройки разработки
+__pycache__/
+*.py[cod]
+/.venv/
+/.idea/
+/.vscode/
+/.vs/
+.env
+.env.*
+!.env.example
+Thumbs.db
+.DS_Store
